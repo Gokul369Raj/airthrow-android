@@ -74,6 +74,16 @@ class AirThrowService : Service() {
                     NotificationManager.IMPORTANCE_DEFAULT,
                 )
             )
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    "airthrow_photos",
+                    "Caught photos",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Photos caught in the background, tap to open in AirThrow"
+                    enableVibration(true)
+                }
+            )
         }
 
         fun buildNotification(context: Context, label: String): Notification {
@@ -116,6 +126,31 @@ class AirThrowService : Service() {
                     ).build()
                 )
                 .build()
+        }
+
+        fun notifyPhoto(context: Context, name: String, id: String) {
+            createChannels(context)
+            val open = PendingIntent.getActivity(
+                context,
+                ("photo:" + id).hashCode(),
+                Intent(context, MainActivity::class.java)
+                    .setAction("com.airthrow.app.OPEN_ARRIVAL")
+                    .putExtra("receipt_id", id)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notification = Notification.Builder(context, "airthrow_photos")
+                .setSmallIcon(android.R.drawable.ic_menu_gallery)
+                .setContentTitle("Photo received")
+                .setContentText("$name · Tap to open in AirThrow")
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .build()
+            try {
+                context.getSystemService(NotificationManager::class.java).notify(103, notification)
+            } catch (_: SecurityException) {
+            }
         }
 
         fun notifyTransfer(context: Context, title: String, body: String) {

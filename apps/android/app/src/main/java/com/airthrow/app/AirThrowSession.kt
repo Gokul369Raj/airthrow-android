@@ -78,6 +78,7 @@ class AirThrowSession(private val context:Context) {
     private var hostServer:SignalingHost?=null
     private var nsdRegistration:NsdManager.RegistrationListener?=null
     @Volatile private var pairingPending=false
+    private var arrivalPendingId:String?=null
     val savedHost:String get()=if(hosting&&shareOrigin.isNotBlank())shareOrigin else if(hosting)trustedOrigin else trustedOrigin
     val isHosting:Boolean get()=hosting
     val isHostActive:Boolean get()=hosting&&hostServer!=null
@@ -219,6 +220,43 @@ class AirThrowSession(private val context:Context) {
         if(!loaded||!pairingPending)return
         pairingPending=false
         main.post{if(loaded)web.evaluateJavascript("window.airthrowOpenPair && window.airthrowOpenPair()",null)}
+    }
+
+    private fun storedArrivalId():String?{
+        val id=preferences.getString("pending_arrival_id",null) ?: return null
+        val at=preferences.getLong("pending_arrival_at",0L)
+        if(System.currentTimeMillis()-at>15*60*1000L){
+            preferences.edit().remove("pending_arrival_id").remove("pending_arrival_at").apply()
+            return null
+        }
+        return id
+    }
+
+    /** Show the full-screen "Caught!" photo view inside the app. */
+    private fun flushArrival(){
+        if(!loaded)return
+        val id=arrivalPendingId ?: storedArrivalId()
+        if(id.isNullOrBlank())return
+        arrivalPendingId=null
+        main.post{
+            if(loaded)web.evaluateJavascript("window.airthrowOpenArrival && window.airthrowOpenArrival(${JSONObject.quote(id)})",null)
+        }
+    }
+
+    fun openArrival(id:String?){
+        val target=id?.takeIf{it.isNotBlank()} ?: storedArrivalId() ?: return
+        arrivalPendingId=target
+        main.post{if(loaded)flushArrival()}
+    }
+
+    private fun launchArrivalActivity(id:String){
+        try{
+            val intent=Intent(context,MainActivity::class.java)
+                .setAction("com.airthrow.app.OPEN_ARRIVAL")
+                .putExtra("receipt_id",id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            context.startActivity(intent)
+        }catch(_:Exception){}
     }
     fun showPairing(open:Boolean){
         if(!open)return
@@ -474,9 +512,13 @@ class AirThrowSession(private val context:Context) {
             }
         }
         @JavascriptInterface fun enablePhotoOverlay(){main.post{
+            if(android.provider.Settings.canDrawOverlays(context)){
+                Toast.makeText(context,"Auto-open over other apps is already allowed.",Toast.LENGTH_SHORT).show();return@post
+            }
             val current=activity?:return@post
-            if(!android.provider.Settings.canDrawOverlays(context))current.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+context.packageName)))
+            try{current.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+context.packageName)))}catch(_:Exception){}
         }}
+        @JavascriptInterface fun hasOverlayPermission():Boolean=android.provider.Settings.canDrawOverlays(context)
         @JavascriptInterface fun showCatchProgress(){main.post{if(activity?.hasWindowFocus()!=true)CaughtPhotoOverlay.progress(context)}}
         @JavascriptInterface fun clearCatchOverlay(){CaughtPhotoOverlay.clear(context)}
         @JavascriptInterface fun previewReceived(id:String):String{
@@ -494,8 +536,24 @@ class AirThrowSession(private val context:Context) {
         }
         @JavascriptInterface fun showCaughtPhoto(id:String){
             val saved=preferences.getString("received-"+id,null)?:return
-            main.post{if(activity?.hasWindowFocus()!=true)CaughtPhotoOverlay.show(context,Uri.parse(saved))}
+            val uri=Uri.parse(saved)
+            val name=preferences.getString("received-name-"+id,"Photo")?:"Photo"
+            preferences.edit().putString("pending_arrival_id",id).putLong("pending_arrival_at",System.currentTimeMillis()).apply()
+            main.post{
+                // Foreground: the renderer already switches to the Caught! photo view.
+                if(activity?.hasWindowFocus()==true&&activity?.isFinishing!=true)return@post
+                // Background: open AirThrow automatically. With "Display over other
+                // apps" granted Android allows this; if an OEM still blocks it, the
+                // animated full-screen photo overlay opens instead.
+                launchArrivalActivity(id)
+                try{AirThrowService.notifyPhoto(context,name,id)}catch(_:Exception){}
+                main.postDelayed({
+                    if(activity?.hasWindowFocus()!=true)CaughtPhotoOverlay.show(context,uri,id)
+                },900)
+            }
         }
+        @JavascriptInterface fun receivedName(id:String):String=preferences.getString("received-name-"+id,"Photo")?:"Photo"
+        @JavascriptInterface fun clearPendingArrival(){preferences.edit().remove("pending_arrival_id").remove("pending_arrival_at").apply()}
 
         @JavascriptInterface fun readShared(id:String,offset:Long,length:Int):String?{
             val source=shareCache[id]?:return null
@@ -507,7 +565,7 @@ class AirThrowSession(private val context:Context) {
             val uri=Uri.parse(saved)
             main.post{try{val view=Intent(Intent.ACTION_VIEW).setDataAndType(uri,context.contentResolver.getType(uri)?:"application/octet-stream").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK);context.startActivity(view)}catch(_:Exception){Toast.makeText(context,"Find the received file in Downloads",Toast.LENGTH_LONG).show()}}
         }
-        @JavascriptInterface fun ready(){main.post{loaded=true;notifyHost();deliverShared();flushPairing();if(galleryPending){galleryPending=false;web.evaluateJavascript("window.airthrowOpenGallery && window.airthrowOpenGallery()",null)}}}
+        @JavascriptInterface fun ready(){main.post{loaded=true;notifyHost();deliverShared();flushPairing();flushArrival();if(galleryPending){galleryPending=false;web.evaluateJavascript("window.airthrowOpenGallery && window.airthrowOpenGallery()",null)}}}
         @JavascriptInterface fun loadIdentity():String {
             return try{
                 val value=preferences.getString("identity",null)?:return ""
@@ -556,7 +614,7 @@ class AirThrowSession(private val context:Context) {
             if(!success){context.contentResolver.delete(entry.first,null,null);return ""}
             context.contentResolver.update(entry.first,ContentValues().apply{put(MediaStore.Downloads.IS_PENDING,0)},null,null)
             val name=context.contentResolver.query(entry.first,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())it.getString(0) else "Received file"}?:"Received file"
-            preferences.edit().putString("received-"+id,entry.first.toString()).apply()
+            preferences.edit().putString("received-"+id,entry.first.toString()).putString("received-name-"+id,name).apply()
             val receipt=JSONObject().put("id",id).put("name",name)
             if(context.contentResolver.getType(entry.first)?.startsWith("image/")==true){
                 try{val bitmap=context.contentResolver.loadThumbnail(entry.first,android.util.Size(112,112),null);val output=ByteArrayOutputStream();bitmap.compress(Bitmap.CompressFormat.JPEG,65,output);bitmap.recycle();receipt.put("preview","data:image/jpeg;base64,"+Base64.encodeToString(output.toByteArray(),Base64.NO_WRAP))}catch(_:Exception){}

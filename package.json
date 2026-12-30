@@ -1,6 +1,6 @@
 {
   "name": "airthrow",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "AirThrow \u2014 local-network file sharing with gesture send, gallery quick-throw and Catch photo (Android APK + desktop host).",
   "main": "apps/desktop/electron/main.mjs",
   "type": "module",

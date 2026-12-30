@@ -108,6 +108,35 @@ function FilePreview({ file }) {
     <File size={20} />
   );
 }
+function GestureFx({ phase = "idle", preview = "", label = "", compact = false }) {
+  const pose = phase === "fist" ? "✊" : "🖐";
+  const flying = phase === "throw" || phase === "caught";
+  return (
+    <div
+      className={
+        "gesture-fx phase-" + phase + (compact ? " compact" : "")
+      }
+      aria-hidden="true"
+    >
+      <span className="fx-spark s1">✦</span>
+      <span className="fx-spark s2">✦</span>
+      <div className="fx-cam">
+        <span className="fx-ring" />
+        <span className="fx-hand">{pose}</span>
+      </div>
+      {flying && (
+        <div className="fx-flight">
+          {preview ? (
+            <img className="fx-photo" src={preview} alt="" />
+          ) : (
+            <span className="fx-photo placeholder">🖼</span>
+          )}
+        </div>
+      )}
+      {label && <span className="fx-label">{label}</span>}
+    </div>
+  );
+}
 function App() {
   const [name, setName] = useState(
     read(
@@ -158,6 +187,8 @@ function App() {
     filesRef = useRef(files),
     onlineRef = useRef(online),
     engine = useRef(),
+    catchModeRef = useRef(false),
+    catchFxTimer = useRef(null),
     nameRef = useRef(name);
   trustedRef.current = trusted;
   filesRef.current = files;
@@ -201,6 +232,7 @@ function App() {
     enabled: false,
   });
   const [arrival, setArrival] = useState(null);
+  const [catchEffect, setCatchEffect] = useState("idle");
   const handoffRef = useRef(null),
     catchVideo = useRef(),
     holdTimer = useRef(null),
@@ -210,6 +242,7 @@ function App() {
     showGrabbedRef = useRef(false),
     galleryRequestRef = useRef(0);
   quickThrowRef.current = quickThrow;
+  catchModeRef.current = catchMode;
   galleryOpenRef.current = galleryOpen;
   galleryMenuOpenRef.current = galleryMenuOpen;
   showGrabbedRef.current = showGrabbed;
@@ -226,6 +259,60 @@ function App() {
     });
   };
 
+  const flashCatchThrow = () => {
+    setCatchEffect("throw");
+    if (catchFxTimer.current) clearTimeout(catchFxTimer.current);
+    catchFxTimer.current = setTimeout(() => {
+      catchFxTimer.current = null;
+      setCatchEffect((value) => (value === "throw" ? "waiting" : value));
+    }, 1800);
+  };
+  const catchOffer = (peer, token) => {
+    if (!handoffRef.current.catch(peer, token)) return false;
+    flashCatchThrow();
+    window.AirThrowAndroid?.showCatchProgress?.();
+    return true;
+  };
+  const showJobArrival = (job) => {
+    setArrival(job);
+    setCatchEffect("caught");
+    window.AirThrowAndroid?.clearCatchOverlay?.();
+    window.airthrow?.showCaught();
+    Promise.all(
+      (job.receipts || []).map(async (receipt) => {
+        if (!receipt.preview) return receipt;
+        try {
+          const preview = window.airthrow
+            ? await window.airthrow.previewReceived(receipt.location)
+            : window.AirThrowAndroid?.previewReceived?.(receipt.id);
+          return preview ? { ...receipt, preview } : receipt;
+        } catch {
+          return receipt;
+        }
+      }),
+    ).then((receipts) =>
+      setArrival((current) =>
+        current?.id === job.id ? { ...current, receipts } : current,
+      ),
+    );
+  };
+  const presentNativeArrival = (id) => {
+    if (!id || !window.AirThrowAndroid) return;
+    const name = window.AirThrowAndroid.receivedName?.(id) || "Photo";
+    const preview = window.AirThrowAndroid.previewReceived?.(id) || "";
+    setArrival({
+      id: "native-" + id,
+      name,
+      handoffId: "native",
+      receipts: [{ id, name, preview }],
+    });
+    setCatchEffect("caught");
+  };
+  const closeArrival = () => {
+    setArrival(null);
+    setCatchEffect("idle");
+    window.AirThrowAndroid?.clearPendingArrival?.();
+  };
   const [androidHost, setAndroidHost] = useState(""),
     [androidShareHost, setAndroidShareHost] = useState(""),
     [now, setNow] = useState(Date.now()),
@@ -263,39 +350,36 @@ function App() {
           job.direction === "Received" &&
           !active(job.status) &&
           job.status !== "Completed"
-        )
+        ) {
           window.AirThrowAndroid?.clearCatchOverlay?.();
+          setCatchEffect("idle");
+        }
+        if (
+          job.direction === "Received" &&
+          active(job.status) &&
+          job.handoffId
+        )
+          setCatchEffect("throw");
         if (!active(job.status))
           setIncoming((old) => (old?.job.id === job.id ? null : old));
-        if (
+        const photoArrived =
           job.status === "Completed" &&
           job.direction === "Received" &&
-          job.handoffId
-        ) {
-          setArrival(job);
-          window.AirThrowAndroid?.clearCatchOverlay?.();
-          window.airthrow?.showCaught();
-          Promise.all(
-            (job.receipts || []).map(async (receipt) => {
-              if (!receipt.preview) return receipt;
-              try {
-                const preview = window.airthrow
-                  ? await window.airthrow.previewReceived(receipt.location)
-                  : window.AirThrowAndroid?.previewReceived?.(receipt.id);
-                return preview ? { ...receipt, preview } : receipt;
-              } catch {
-                return receipt;
-              }
-            }),
-          ).then((receipts) =>
-            setArrival((current) =>
-              current?.id === job.id ? { ...current, receipts } : current,
-            ),
-          );
+          job.receipts?.some((receipt) => receipt.preview);
+        const caught =
+          job.status === "Completed" &&
+          job.direction === "Received" &&
+          (job.handoffId || (catchModeRef.current && photoArrived));
+        if (caught) {
+          showJobArrival(job);
           if (window.AirThrowAndroid && job.receipts?.[0]?.id)
             window.AirThrowAndroid.showCaughtPhoto(job.receipts[0].id);
         }
-        if (job.status === "Completed" && notificationRef.current)
+        if (
+          job.status === "Completed" &&
+          notificationRef.current &&
+          !(caught && window.AirThrowAndroid)
+        )
           notifyTransfer("Transfer completed", job.name);
       },
       (job, answer) => {
@@ -332,13 +416,13 @@ function App() {
     });
   useEffect(() => {
     window.airthrowNativeCatch = () => {
-      if (handoffRef.current.catch())
-        window.AirThrowAndroid?.showCatchProgress?.();
+      catchOffer(undefined, undefined);
     };
     window.airthrowNativeCatchStatus = (state) => setTracking({ state });
     window.airthrowNativeCatchError = (message) => setNotice(message);
     window.airthrowNativeCatchStopped = () => {
       setCatchMode(false);
+      setCatchEffect("idle");
       handoffRef.current.enable(false);
     };
     window.airthrowNativeCatchStarted = () => {
@@ -346,6 +430,7 @@ function App() {
       handoffRef.current.enable(true);
       setTracking({ state: "Show a fist, then open your palm" });
     };
+    window.airthrowOpenArrival = (id) => presentNativeArrival(id);
     if (window.AirThrowAndroid?.isCatchActive?.()) {
       window.airthrowNativeCatchStarted();
     }
@@ -368,12 +453,14 @@ function App() {
       delete window.airthrowNativeCatchStarted;
       delete window.airthrowNativeCatchError;
       delete window.airthrowOpenPair;
+      delete window.airthrowOpenArrival;
     };
   }, []);
   const startCatch = () => {
     setGesture(false);
     setQuickThrow(false);
     setCatchMode(true);
+    setCatchEffect("idle");
     handoffRef.current.enable(true);
     setTracking({ state: "Show a fist, then open your palm" });
     if (window.AirThrowAndroid) window.AirThrowAndroid.startCatch();
@@ -381,6 +468,11 @@ function App() {
   };
   const stopCatch = () => {
     setCatchMode(false);
+    setCatchEffect("idle");
+    if (catchFxTimer.current) {
+      clearTimeout(catchFxTimer.current);
+      catchFxTimer.current = null;
+    }
     handoffRef.current.enable(false);
     window.AirThrowAndroid?.stopCatch?.();
     window.airthrow?.setCatchActive(false);
@@ -394,7 +486,7 @@ function App() {
       (result) => {
         setTracking(result);
         if (result.handoff && handoffRef.current.snapshot().offers.length)
-          handoffRef.current.catch();
+          catchOffer(undefined, undefined);
       },
       sensitivity,
       "catch",
@@ -761,10 +853,10 @@ function App() {
       showGrabbed &&
       !!handoffView.outgoing &&
       !quickThrow;
-    const fullscreen = galleryOpen || quickThrow || grabbed;
-    const darkSurface = dark || quickThrow || grabbed;
+    const fullscreen = galleryOpen || quickThrow || grabbed || !!arrival;
+    const darkSurface = dark || quickThrow || grabbed || !!arrival;
     window.AirThrowAndroid?.setFullscreen?.(fullscreen, darkSurface);
-  }, [galleryOpen, quickThrow, showGrabbed, handoffView.outgoing, dark]);
+  }, [galleryOpen, quickThrow, showGrabbed, handoffView.outgoing, dark, arrival]);
   useEffect(() => {
     if (!galleryOpen) return;
     const keydown = (event) => {
@@ -1184,6 +1276,22 @@ function App() {
   const trackingState = tracking?.state || "";
   const grabCameraError = trackingState.startsWith("Camera unavailable");
   const grabPrimed = /Close your fist/i.test(trackingState);
+  const catchFxPhase =
+    catchEffect === "throw" || catchEffect === "caught"
+      ? catchEffect
+      : /Fist detected|Open your palm to catch/i.test(trackingState)
+        ? "fist"
+        : "idle";
+  const catchFxLabel =
+    catchEffect === "throw"
+      ? "Throw!"
+      : catchEffect === "caught"
+        ? "Caught!"
+        : catchFxPhase === "fist"
+          ? "Open your palm!"
+          : handoffView.offers.length
+            ? "Fist → open palm"
+            : "Camera ready";
   const grabInstruction = grabCameraError
     ? "Camera unavailable"
     : grabPrimed
@@ -1351,9 +1459,7 @@ function App() {
                   <button
                     key={offer.token}
                     className="btn yellow compact"
-                    onClick={() =>
-                      handoffRef.current.catch(offer.peer, offer.token)
-                    }
+                    onClick={() => catchOffer(offer.peer, offer.token)}
                   >
                     <Hand size={16} /> Catch
                     {handoffView.offers.length > 1 ? " " + offer.name : ""}
@@ -1928,7 +2034,7 @@ function App() {
             <span>
               <ShieldCheck size={16} /> Your files. Your network.
             </span>
-            <span>AirThrow v0.1.3</span>
+            <span>AirThrow v0.1.4</span>
           </footer>
         </div>
       </main>
@@ -2260,6 +2366,20 @@ function App() {
                 playsInline
               />
             )}
+            {!grabCameraError && (
+              <GestureFx
+                phase={handoffView.outgoing ? "throw" : grabPrimed ? "fist" : "idle"}
+                preview={grabPreview}
+                label={
+                  handoffView.outgoing
+                    ? "Throw!"
+                    : grabPrimed
+                      ? "Fist locked!"
+                      : "Open palm to camera"
+                }
+                compact
+              />
+            )}
             <div
               className={"grab-instructions" + (grabPrimed ? " primed" : "")}
               role="status"
@@ -2407,6 +2527,12 @@ function App() {
                 <strong>
                   <Check size={22} /> Photo grabbed!
                 </strong>
+                <GestureFx
+                  phase="throw"
+                  preview={grabPreview}
+                  label="Thrown to device!"
+                  compact
+                />
                 <p>Open your fist near the receiving device.</p>
                 <small>
                   Expires in{" "}
@@ -2453,6 +2579,11 @@ function App() {
                 playsInline
               />
             )}
+            <GestureFx
+              phase={catchFxPhase}
+              preview={arrival?.receipts?.[0]?.preview || ""}
+              label={catchFxLabel}
+            />
             <p role="status">
               {handoffView.offers.length
                 ? tracking.state
@@ -2464,9 +2595,7 @@ function App() {
                 <span>{offer.name}</span>
                 <button
                   className="btn yellow compact"
-                  onClick={() =>
-                    handoffRef.current.catch(offer.peer, offer.token)
-                  }
+                  onClick={() => catchOffer(offer.peer, offer.token)}
                 >
                   Catch
                 </button>
@@ -2475,14 +2604,17 @@ function App() {
             {window.AirThrowAndroid && (
               <>
                 <p>
-                  Keep Catch mode enabled to catch repeatedly from the home
-                  screen or another app. Stop the camera when finished.
+                  Keep Catch mode enabled to catch from the home screen or
+                  another app. Allow “Display over other apps” so the caught
+                  photo opens automatically on screen.
                 </p>
                 <button
                   className="btn"
                   onClick={() => window.AirThrowAndroid.enablePhotoOverlay()}
                 >
-                  Allow received photo preview over apps
+                  {window.AirThrowAndroid.hasOverlayPermission?.()
+                    ? "Auto-open over apps: On"
+                    : "Allow auto-open over apps"}
                 </button>
               </>
             )}
@@ -2493,53 +2625,72 @@ function App() {
         </div>
       )}
       {arrival && (
-        <div className="overlay">
+        <div className="overlay arrival-overlay">
           <section
-            className="modal arrival"
+            className="arrival-view"
             role="dialog"
             aria-label="Photo received"
           >
             <button
-              className="close icon-btn"
-              onClick={() => setArrival(null)}
+              className="close icon-btn arrival-close"
+              onClick={closeArrival}
               aria-label="Close received photo"
             >
               <X />
             </button>
-            <h2>Caught!</h2>
-            <p>{arrival.name} · Transfer complete.</p>
+            <div className="arrival-head">
+              <div className="arrival-hands" aria-hidden="true">
+                <span className="fist">✊</span>
+                <span className="whoosh">✦</span>
+                <span className="palm">🖐</span>
+              </div>
+              <h2>Caught!</h2>
+              <p>{arrival.name} · Transfer complete.</p>
+            </div>
             {arrival.receipts?.map((receipt, i) => (
-              <div key={i}>
-                {receipt.preview && (
-                  <img
-                    className="arrival-photo"
-                    src={receipt.preview}
-                    alt={receipt.name}
-                  />
-                )}
+              <div className="arrival-media" key={receipt.id || i}>
+                <div className="arrival-stage">
+                  <span className="arrival-burst" aria-hidden="true" />
+                  {receipt.preview ? (
+                    <img
+                      className="arrival-photo"
+                      src={receipt.preview}
+                      alt={receipt.name}
+                    />
+                  ) : (
+                    <div className="grab-stage-file">
+                      <File size={72} />
+                      <strong>{receipt.name}</strong>
+                    </div>
+                  )}
+                </div>
                 {(receipt.location || receipt.id) && (
-                  <button
-                    className="btn yellow full"
-                    onClick={() => {
-                      if (window.airthrow)
-                        window.airthrow.revealReceived(receipt.location);
-                      else window.AirThrowAndroid?.openReceived(receipt.id);
-                    }}
-                  >
-                    Open {receipt.name}
-                  </button>
+                  <div className="arrival-actions">
+                    <button
+                      className="btn yellow full"
+                      onClick={() => {
+                        if (window.airthrow)
+                          window.airthrow.revealReceived(receipt.location);
+                        else window.AirThrowAndroid?.openReceived(receipt.id);
+                      }}
+                    >
+                      Open {receipt.name}
+                    </button>
+                  </div>
                 )}
               </div>
             ))}
-            <button
-              className="btn compact"
-              onClick={() => {
-                setArrival(null);
-                setPage("Activity");
-              }}
-            >
-              View activity
-            </button>
+            <div className="arrival-actions">
+              <button
+                className="btn compact"
+                onClick={() => {
+                  closeArrival();
+                  setPage("Activity");
+                }}
+              >
+                View activity
+              </button>
+            </div>
           </section>
         </div>
       )}

@@ -14,6 +14,7 @@ import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.net.Uri
+import android.provider.Settings
 import android.widget.*
 import android.graphics.Color
 import android.graphics.Typeface
@@ -144,7 +145,7 @@ class MainActivity : Activity() {
         val prefs=getPreferences(0)
         if(prefs.getBoolean("setup_explained",false))return
         AlertDialog.Builder(this).setTitle("Set up AirThrow")
-            .setMessage("Allow camera for hand gestures and notifications for receiving files while AirThrow runs in the background. Swiping AirThrow from recents keeps Catch and hosting alive; if your phone has an aggressive battery saver, set AirThrow to Unrestricted battery. Gallery items are shared through Android's Share menu.")
+            .setMessage("Allow camera for hand gestures and notifications for receiving files while AirThrow runs in the background. Swiping AirThrow from recents keeps Catch and hosting alive; if your phone has an aggressive battery saver, set AirThrow to Unrestricted battery. When you enable Catch, AirThrow will also ask for \"Display over other apps\" so caught photos can open automatically on screen. Gallery items are shared through Android's Share menu.")
             .setPositiveButton("Continue"){_,_->
                 prefs.edit().putBoolean("setup_explained",true).apply()
                 val required=mutableListOf<String>()
@@ -185,13 +186,28 @@ class MainActivity : Activity() {
         try {
             if(session.isConfigured)startListener()
             startForegroundService(Intent(this,CatchCameraService::class.java))
+            ensureOverlayPrompt()
         }
         catch(error:Exception){
             session.nativeCatchError(error.message?:"Cannot start Catch camera")
             session.nativeCatchStopped()
         }
     }
-    override fun onResume(){super.onResume();refreshTopBar(false)}
+    private fun ensureOverlayPrompt() {
+        if (Settings.canDrawOverlays(this)) return
+        val prefs = getSharedPreferences("airthrow", MODE_PRIVATE)
+        if (prefs.getBoolean("overlay_prompted", false)) return
+        prefs.edit().putBoolean("overlay_prompted", true).apply()
+        AlertDialog.Builder(this)
+            .setTitle("Auto-open caught photos")
+            .setMessage("Allow AirThrow to display over other apps so a caught photo opens automatically on screen even when AirThrow is in the background or was swiped away.")
+            .setPositiveButton("Allow") { _, _ ->
+                try { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))) } catch (_: Exception) {}
+            }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+    override fun onResume(){super.onResume();CaughtPhotoOverlay.clear(this);refreshTopBar(false)}
     override fun onRequestPermissionsResult(requestCode:Int,permissions:Array<out String>,results:IntArray){
         super.onRequestPermissionsResult(requestCode,permissions,results)
         if(requestCode==21){val request=pendingPermission;pendingPermission=null;if(results.firstOrNull()==PackageManager.PERMISSION_GRANTED)request?.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) else request?.deny()}
@@ -206,6 +222,7 @@ class MainActivity : Activity() {
         when(intent.action){
             "com.airthrow.app.QUICK_GRAB"->session.openGallery()
             "com.airthrow.app.QUICK_THROW"->startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true),23)
+            "com.airthrow.app.OPEN_ARRIVAL"->session.openArrival(intent.getStringExtra("receipt_id"))
             Intent.ACTION_VIEW->{
                 val uri=intent.data
                 if(uri!=null)
