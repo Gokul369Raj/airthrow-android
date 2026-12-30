@@ -11,10 +11,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <application android:label="AirThrow" android:icon="@drawable/ic_airthrow" android:theme="@style/AppTheme" android:usesCleartextTraffic="true" android:allowBackup="false">
         <receiver android:name=".BootReceiver" android:exported="false"><intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter></receiver>
-        <service android:name=".CatchCameraService" android:exported="false" android:foregroundServiceType="camera"/>
-        <service android:name=".AirThrowService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+        <service android:name=".CatchCameraService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="camera"/>
+        <service android:name=".AirThrowService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="connectedDevice"/>
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>

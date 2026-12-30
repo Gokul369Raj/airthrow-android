@@ -227,8 +227,11 @@ function App() {
   };
 
   const [androidHost, setAndroidHost] = useState(""),
+    [androidShareHost, setAndroidShareHost] = useState(""),
     [now, setNow] = useState(Date.now()),
     [rename, setRename] = useState(null);
+  const shareHostRef = useRef("");
+  shareHostRef.current = androidShareHost;
   if (!engine.current)
     engine.current = new Transfers(
       signedSignal,
@@ -338,6 +341,21 @@ function App() {
       setCatchMode(false);
       handoffRef.current.enable(false);
     };
+    window.airthrowNativeCatchStarted = () => {
+      setCatchMode(true);
+      handoffRef.current.enable(true);
+      setTracking({ state: "Show a fist, then open your palm" });
+    };
+    if (window.AirThrowAndroid?.isCatchActive?.()) {
+      window.airthrowNativeCatchStarted();
+    }
+    window.airthrowOpenPair = () => {
+      setGalleryOpen(false);
+      setQuickThrow(false);
+      setGesture(false);
+      setShowGrabbed(false);
+      openPair();
+    };
     const timer = setInterval(() => {
       if (handoffRef.current.offers.size || handoffRef.current.outgoing)
         handoffRef.current.changed();
@@ -347,7 +365,9 @@ function App() {
       delete window.airthrowNativeCatch;
       delete window.airthrowNativeCatchStatus;
       delete window.airthrowNativeCatchStopped;
+      delete window.airthrowNativeCatchStarted;
       delete window.airthrowNativeCatchError;
+      delete window.airthrowOpenPair;
     };
   }, []);
   const startCatch = () => {
@@ -518,9 +538,10 @@ function App() {
     }
   };
   useEffect(() => {
-    window.airthrowConnect = (host, pair, hostId) => {
+    window.airthrowConnect = (host, pair, hostId, shareHost) => {
       hostIdRef.current = hostId || "";
       setAndroidHost(host);
+      setAndroidShareHost(shareHost || "");
       if (pair) {
         setCode(pair);
         setModal("pair");
@@ -532,8 +553,14 @@ function App() {
     };
     window.airthrowDisconnect = () => {
       setAndroidHost("");
+      setAndroidShareHost("");
       setOnline([]);
       setConnected(false);
+      setInvite(null);
+      setQr("");
+      setModal((current) =>
+        current === "pair" || current === "verify" ? "" : current,
+      );
     };
     return () => {
       delete window.airthrowConnect;
@@ -617,9 +644,12 @@ function App() {
           if (m.type === "invite") {
             invitationCode.current = m.code;
             setInvite(m);
-            const host = networkRef.current[0] || location.hostname;
-            const url = new URL(androidHost || desktopHost || location.href);
-            if (!androidHost && !desktopHost) url.hostname = host;
+            const shareHost = shareHostRef.current;
+            const url = new URL(
+              shareHost || androidHost || desktopHost || location.href,
+            );
+            if (!shareHost && !androidHost && !desktopHost)
+              url.hostname = networkRef.current[0] || location.hostname;
             url.searchParams.set("pair", m.code);
             const serverId = desktopHost ? remoteId : hostIdRef.current;
             if (serverId) url.searchParams.set("hostId", serverId);
@@ -1195,9 +1225,15 @@ function App() {
           <div className="local-card">
             <div className="status">
               <span className={"dot " + (connected ? "green" : "")} />
-              {connected ? "Network online" : "Reconnecting"}
+              {connected
+                ? androidShareHost
+                  ? "Hosting on this phone"
+                  : "Network online"
+                : "Reconnecting"}
             </div>
-            <span>Local network · Private</span>
+            <span>
+              {androidShareHost ? androidShareHost : "Local network · Private"}
+            </span>
           </div>
           <button className="nav theme" onClick={() => setDark(!dark)}>
             {dark ? <Sun size={20} /> : <Moon size={20} />}{" "}
@@ -1892,7 +1928,7 @@ function App() {
             <span>
               <ShieldCheck size={16} /> Your files. Your network.
             </span>
-            <span>AirThrow v0.1.2</span>
+            <span>AirThrow v0.1.3</span>
           </footer>
         </div>
       </main>
@@ -2568,10 +2604,11 @@ function App() {
                     Refresh
                   </button>
                 </small>
-                {(network[0] || desktopHost || androidHost) && (
+                {(network[0] || desktopHost || androidHost || androidShareHost) && (
                   <p className="address">
                     Server:{" "}
-                    {androidHost ||
+                    {androidShareHost ||
+                      androidHost ||
                       desktopHost ||
                       "http://" + network[0] + ":" + (location.port || 5173)}
                   </p>

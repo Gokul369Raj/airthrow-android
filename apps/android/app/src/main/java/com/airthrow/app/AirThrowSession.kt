@@ -34,6 +34,11 @@ import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.Response
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -44,7 +49,8 @@ import android.security.keystore.KeyProperties
 object AirThrowRuntime {
     private var active:AirThrowSession?=null
     fun get(context:Context):AirThrowSession = active ?: AirThrowSession(context.applicationContext).also { active=it }
-    fun stop(){active?.disconnect();active?.pauseCamera()}
+    fun peek():AirThrowSession?=active
+    fun stop(){active?.shutdownForUserStop()}
 }
 
 class AirThrowSession(private val context:Context) {
@@ -53,7 +59,7 @@ class AirThrowSession(private val context:Context) {
     private val wrapper=MutableContextWrapper(context)
     private var activity: MainActivity?=null
     private val assetOrigin="https://appassets.androidplatform.net"
-    private val http=OkHttpClient()
+    private val http=OkHttpClient.Builder().pingInterval(20,TimeUnit.SECONDS).connectTimeout(8,TimeUnit.SECONDS).build()
     @Volatile private var socket:WebSocket?=null
     private var loaded=false
     private var listening=false
@@ -67,7 +73,21 @@ class AirThrowSession(private val context:Context) {
     private val shared=mutableListOf<Uri>()
     private val shareCache=ConcurrentHashMap<String,File>()
     private val downloads=mutableMapOf<String, Pair<Uri,OutputStream>>()
-    val savedHost:String get()=trustedOrigin
+    private var hosting=preferences.getBoolean("hosting",false)
+    private var shareOrigin=""
+    private var hostServer:SignalingHost?=null
+    private var nsdRegistration:NsdManager.RegistrationListener?=null
+    @Volatile private var pairingPending=false
+    val savedHost:String get()=if(hosting&&shareOrigin.isNotBlank())shareOrigin else if(hosting)trustedOrigin else trustedOrigin
+    val isHosting:Boolean get()=hosting
+    val isHostActive:Boolean get()=hosting&&hostServer!=null
+    val isConfigured:Boolean get()=hosting||trustedOrigin.isNotBlank()
+    fun backgroundLabel():String=when{
+        hosting&&shareOrigin.isNotBlank()->"Hosting on $shareOrigin"
+        hosting->"Hosting on this phone"
+        trustedOrigin.isNotBlank()->"Connected to $trustedOrigin"
+        else->"Listening on local Wi-Fi"
+    }
 
     private val web:WebView
     init {
@@ -83,6 +103,10 @@ class AirThrowSession(private val context:Context) {
             // gesture unless autoplay is allowed; Android would otherwise
             // reject video.play() and hand tracking would never receive frames.
             settings.mediaPlaybackRequiresUserGesture=false
+            // Keep the renderer at foreground priority after the activity is
+            // swiped away; the foreground services keep signaling and Catch
+            // alive while the detached WebView handles protocol messages.
+            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,false)
             addJavascriptInterface(NativeBridge(),"AirThrowAndroid")
             webViewClient=object:WebViewClient(){
                 override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest)=request.url.host!="appassets.androidplatform.net"
@@ -112,6 +136,7 @@ class AirThrowSession(private val context:Context) {
             }
         }
         web.loadUrl("$assetOrigin/index.html")
+        restoreConnection()
     }
     fun attach(current:MainActivity,container:FrameLayout){
         (web.parent as? ViewGroup)?.removeView(web)
@@ -127,6 +152,7 @@ class AirThrowSession(private val context:Context) {
     fun nativeCatchStatus(message:String){web.evaluateJavascript("window.airthrowNativeCatchStatus && window.airthrowNativeCatchStatus(${JSONObject.quote(message)})",null)}
     fun nativeCatch(){web.evaluateJavascript("window.airthrowNativeCatch && window.airthrowNativeCatch()",null)}
     fun nativeCatchStopped(){web.evaluateJavascript("window.airthrowNativeCatchStopped && window.airthrowNativeCatchStopped()",null)}
+    fun nativeCatchStarted(){web.evaluateJavascript("window.airthrowNativeCatchStarted && window.airthrowNativeCatchStarted()",null)}
     fun nativeCatchError(message:String){web.evaluateJavascript("window.airthrowNativeCatchError && window.airthrowNativeCatchError(${JSONObject.quote(message)})",null)}
     fun pauseCamera(){web.evaluateJavascript("window.airthrowPauseCamera && window.airthrowPauseCamera()",null)}
     fun requestBack(onUnhandled:()->Unit){
@@ -169,32 +195,156 @@ class AirThrowSession(private val context:Context) {
             bytes
         }catch(_:Exception){null}
     }
-    fun restoreConnection(){if(trustedOrigin.isNotBlank()){listening=true;notifyHost();discoverHost()}}
-    fun disconnect(){
-        context.stopService(Intent(context,CatchCameraService::class.java))
+    private fun primaryLanAddress():String?{
+        val candidates=mutableListOf<Pair<Int,String>>()
+        try{
+            for(ni in Collections.list(NetworkInterface.getNetworkInterfaces())){
+                if(!ni.isUp||ni.isLoopback)continue
+                for(address in Collections.list(ni.inetAddresses)){
+                    if(address !is Inet4Address||address.isLoopbackAddress||address.isLinkLocalAddress)continue
+                    val ip=address.hostAddress?:continue
+                    if(!NetAddress.isLanCandidate(ni.name,ip))continue
+                    val name=ni.name.lowercase(Locale.US)
+                    var score=100
+                    if(name.startsWith("wlan")||name.startsWith("ap")||name.startsWith("swlan")||name.startsWith("eth")||name.startsWith("p2p"))score=0
+                    score+=when{ip.startsWith("192.168.")->1;ip.startsWith("10.")->2;else->3}
+                    candidates.add(score to ip)
+                }
+            }
+        }catch(_:Exception){}
+        return candidates.sortedWith(compareBy({it.first},{it.second})).firstOrNull()?.second
+    }
+
+    private fun flushPairing(){
+        if(!loaded||!pairingPending)return
+        pairingPending=false
+        main.post{if(loaded)web.evaluateJavascript("window.airthrowOpenPair && window.airthrowOpenPair()",null)}
+    }
+    fun showPairing(open:Boolean){
+        if(!open)return
+        pairingPending=true
+        flushPairing()
+    }
+
+    private fun registerNsd(port:Int){
+        if(nsdRegistration!=null||hostId.isBlank())return
+        val manager=context.getSystemService(NsdManager::class.java)?:return
+        val info=NsdServiceInfo().apply{
+            serviceName="AirThrow "+hostId.take(8)
+            serviceType="_airthrow._tcp."
+            this.port=port
+            setAttribute("id",hostId)
+        }
+        val listener=object:NsdManager.RegistrationListener{
+            override fun onServiceRegistered(info:NsdServiceInfo){}
+            override fun onRegistrationFailed(info:NsdServiceInfo,errorCode:Int){nsdRegistration=null}
+            override fun onServiceUnregistered(info:NsdServiceInfo){nsdRegistration=null}
+            override fun onUnregistrationFailed(info:NsdServiceInfo,errorCode:Int){nsdRegistration=null}
+        }
+        nsdRegistration=listener
+        try{manager.registerService(info,NsdManager.PROTOCOL_DNS_SD,listener)}catch(_:Exception){nsdRegistration=null}
+    }
+
+    private fun unregisterNsd(){
+        val current=nsdRegistration?:return
+        nsdRegistration=null
+        try{context.getSystemService(NsdManager::class.java)?.unregisterService(current)}catch(_:Exception){}
+    }
+
+    private fun closeHostServer(){
+        try{hostServer?.stop()}catch(_:Exception){}
+        hostServer=null
+        unregisterNsd()
+    }
+
+    private fun stopHostingInternal(clearConfig:Boolean){
+        closeHostServer()
+        hosting=false
+        pairingPending=false
+        shareOrigin=""
+        if(clearConfig){trustedOrigin="";preferences.edit().putBoolean("hosting",false).remove("host").remove("hostId").apply()}
+        else preferences.edit().putBoolean("hosting",false).apply()
+    }
+
+    fun restoreConnection(){
+        if(hosting){
+            if(hostServer==null&&!startHosting(false))return
+            if(hostServer!=null){listening=true;notifyHost()}
+            return
+        }
+        if(trustedOrigin.isNotBlank()){listening=true;notifyHost();discoverHost()}
+    }
+
+    fun startHosting(openPair:Boolean=true):Boolean{
+        if(hosting&&hostServer!=null){listening=true;notifyHost();if(openPair)showPairing(true);return true}
+        val address=primaryLanAddress()?:return false
+        val server=SignalingHost(5173)
+        val bound=try{server.start()}catch(_:Exception){return false}
+        val own=preferences.getString("ownHostId","").orEmpty().ifBlank{UUID.randomUUID().toString().also{preferences.edit().putString("ownHostId",it).apply()}}
+        discovery?.let{try{discoveryManager.stopServiceDiscovery(it)}catch(_:Exception){}};discovery=null
+        closeHostServer()
+        hostServer=server
+        hosting=true
+        hostId=own
+        trustedOrigin="http://127.0.0.1:$bound"
+        shareOrigin="http://$address:$bound"
+        pairCode=""
+        listening=true
+        preferences.edit().putString("host",trustedOrigin).putString("hostId",own).putBoolean("hosting",true).apply()
+        registerNsd(bound)
+        notifyHost()
+        if(openPair)showPairing(true)
+        return true
+    }
+
+    fun stopHostingByUser(){
+        stopHostingInternal(true)
         listening=false
+        pairCode=""
+        discovery?.let{try{discoveryManager.stopServiceDiscovery(it)}catch(_:Exception){}};discovery=null
+        preferences.edit().putBoolean("catch_enabled",false).putBoolean("listen_at_boot",false).apply()
+        CatchCameraService.armed=false
+        context.stopService(Intent(context,CatchCameraService::class.java))
+        context.stopService(Intent(context,AirThrowService::class.java))
+        web.evaluateJavascript("window.airthrowDisconnect && window.airthrowDisconnect()",null)
+        socket?.cancel();socket=null
+    }
+
+    fun shutdownForUserStop(){
+        if(hosting)stopHostingInternal(true) else closeHostServer()
+        listening=false
+        preferences.edit().putBoolean("catch_enabled",false).apply()
+        CatchCameraService.armed=false
+        context.stopService(Intent(context,CatchCameraService::class.java))
         discovery?.let{try{discoveryManager.stopServiceDiscovery(it)}catch(_:Exception){}};discovery=null
         web.evaluateJavascript("window.airthrowDisconnect && window.airthrowDisconnect()",null)
         socket?.cancel();socket=null
     }
+
     fun connect(raw:String):Boolean {
         val uri=Uri.parse(if(raw.contains("://"))raw else "http://$raw")
         val host=uri.host.orEmpty()
-        val privateHost=host.matches(Regex("192\\.168\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(1[6-9]|2[0-9]|3[01])\\.\\d{1,3}\\.\\d{1,3}"))
-        if(uri.scheme !in listOf("http","https") || !privateHost || uri.userInfo!=null)return false
+        if(uri.scheme !in listOf("http","https")||!NetAddress.isPrivateIpv4(host)||uri.userInfo!=null)return false
+        closeHostServer()
+        hosting=false
+        pairingPending=false
+        shareOrigin=""
         trustedOrigin="${uri.scheme}://$host:${if(uri.port==-1)if(uri.scheme=="https")443 else 80 else uri.port}"
         pairCode=uri.getQueryParameter("pair").orEmpty()
         val proposedId=uri.getQueryParameter("hostId")
-        if(proposedId!=null&&proposedId.matches(Regex("[a-fA-F0-9-]{36}")))hostId=proposedId
-        preferences.edit().putString("host",trustedOrigin).putString("hostId",hostId).apply()
+        hostId=if(proposedId!=null&&proposedId.matches(Regex("[a-fA-F0-9-]{36}")))proposedId else ""
+        preferences.edit().putString("host",trustedOrigin).putString("hostId",hostId).putBoolean("hosting",false).apply()
+        discovery?.let{try{discoveryManager.stopServiceDiscovery(it)}catch(_:Exception){}};discovery=null
         listening=true;notifyHost();discoverHost()
         return true
     }
+
     private fun notifyHost(){
         if(!loaded||!listening||trustedOrigin.isBlank())return
-        web.evaluateJavascript("window.airthrowConnect && window.airthrowConnect(${JSONObject.quote(trustedOrigin)},${JSONObject.quote(pairCode)},${JSONObject.quote(hostId)})",null)
+        web.evaluateJavascript("window.airthrowConnect && window.airthrowConnect(${JSONObject.quote(trustedOrigin)},${JSONObject.quote(pairCode)},${JSONObject.quote(hostId)},${JSONObject.quote(if(hosting)shareOrigin else "")})",null)
         pairCode=""
     }
+
     @Suppress("DEPRECATION")
     private fun discoverHost(){
         if(hostId.isBlank()||discovery!=null)return
@@ -275,7 +425,12 @@ class AirThrowSession(private val context:Context) {
             }
         }
         @JavascriptInterface fun setCatchArmed(value:Boolean){CatchCameraService.armed=value}
-        @JavascriptInterface fun stopCatch(){main.post{context.stopService(Intent(context,CatchCameraService::class.java))}}
+        @JavascriptInterface fun stopCatch(){main.post{
+            preferences.edit().putBoolean("catch_enabled",false).apply()
+            CatchCameraService.armed=false
+            context.stopService(Intent(context,CatchCameraService::class.java))
+        }}
+        @JavascriptInterface fun isCatchActive():Boolean=preferences.getBoolean("catch_enabled",false)
         @JavascriptInterface fun setFullscreen(enabled:Boolean,dark:Boolean){main.post{activity?.applyFullscreen(enabled,dark)}}
         @JavascriptInterface fun hasGalleryPermission():Boolean=activity?.hasGalleryPermission()?:false
         @JavascriptInterface fun requestGalleryPermission(){main.post{activity?.requestGalleryPermission()}}
@@ -352,7 +507,7 @@ class AirThrowSession(private val context:Context) {
             val uri=Uri.parse(saved)
             main.post{try{val view=Intent(Intent.ACTION_VIEW).setDataAndType(uri,context.contentResolver.getType(uri)?:"application/octet-stream").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK);context.startActivity(view)}catch(_:Exception){Toast.makeText(context,"Find the received file in Downloads",Toast.LENGTH_LONG).show()}}
         }
-        @JavascriptInterface fun ready(){main.post{loaded=true;notifyHost();deliverShared();if(galleryPending){galleryPending=false;web.evaluateJavascript("window.airthrowOpenGallery && window.airthrowOpenGallery()",null)}}}
+        @JavascriptInterface fun ready(){main.post{loaded=true;notifyHost();deliverShared();flushPairing();if(galleryPending){galleryPending=false;web.evaluateJavascript("window.airthrowOpenGallery && window.airthrowOpenGallery()",null)}}}
         @JavascriptInterface fun loadIdentity():String {
             return try{
                 val value=preferences.getString("identity",null)?:return ""
@@ -371,16 +526,18 @@ class AirThrowSession(private val context:Context) {
             if(trustedOrigin.isBlank()||!listening)return
             socket?.cancel()
             val target=trustedOrigin.replaceFirst("https://","wss://").replaceFirst("http://","ws://")+"/signal"
-            socket=http.newWebSocket(Request.Builder().url(target).build(),object:WebSocketListener(){
-                override fun onOpen(webSocket:WebSocket,response:Response){dispatch(webSocket,"open","")}
-                override fun onMessage(webSocket:WebSocket,text:String){dispatch(webSocket,"message",text)}
-                override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){dispatch(webSocket,"close","")}
-                override fun onClosed(webSocket:WebSocket,code:Int,reason:String){dispatch(webSocket,"close","")}
-            })
+            try{
+                socket=http.newWebSocket(Request.Builder().url(target).build(),object:WebSocketListener(){
+                    override fun onOpen(webSocket:WebSocket,response:Response){dispatch(webSocket,"open","")}
+                    override fun onMessage(webSocket:WebSocket,text:String){dispatch(webSocket,"message",text)}
+                    override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){dispatch(webSocket,"close","")}
+                    override fun onClosed(webSocket:WebSocket,code:Int,reason:String){dispatch(webSocket,"close","")}
+                })
+            }catch(_:Exception){dispatch(null,"close","")}
         }
         @JavascriptInterface fun sendSignal(message:String):Boolean=socket?.send(message)?:false
         @JavascriptInterface fun closeSignal(){socket?.cancel();socket=null}
-        private fun dispatch(source:WebSocket,type:String,value:String){main.post{if(socket===source)web.evaluateJavascript("window.airthrowSignalEvent && window.airthrowSignalEvent(${JSONObject.quote(type)},${JSONObject.quote(value)})",null)}}
+        private fun dispatch(source:WebSocket?,type:String,value:String){main.post{if(source==null||socket===source)web.evaluateJavascript("window.airthrowSignalEvent && window.airthrowSignalEvent(${JSONObject.quote(type)},${JSONObject.quote(value)})",null)}}
         @JavascriptInterface fun notifyTransfer(title:String,body:String){AirThrowService.notifyTransfer(context,title.take(80),body.take(180))}
         @JavascriptInterface @Synchronized fun begin(name:String,mime:String):String {
             val safe=name.substringAfterLast('/').substringAfterLast('\\').take(180).ifBlank{"received-file"}

@@ -23,6 +23,7 @@ import com.google.zxing.integration.android.IntentIntegrator
 class MainActivity : Activity() {
     private lateinit var session: AirThrowSession
     private lateinit var address: EditText
+    private lateinit var hostButton: Button
     private lateinit var buttons: LinearLayout
     private lateinit var rootView: LinearLayout
     private lateinit var webContainer: FrameLayout
@@ -40,7 +41,7 @@ class MainActivity : Activity() {
             setPadding(14.dp, 30.dp, 14.dp, 12.dp)
         }
         address = EditText(this).apply {
-            hint = "Desktop server address"
+            hint = "Wi-Fi host address (192.168.x.x:5173)"
             setSingleLine()
             setText(session.savedHost)
             setTextColor(Color.BLACK)
@@ -49,8 +50,10 @@ class MainActivity : Activity() {
         buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val connect = actionButton("Connect", 0xfff8df4e.toInt()) { connect(address.text.toString()) }
         val scan = actionButton("Scan QR", 0xffc5ed81.toInt()) { IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE).setPrompt("Scan AirThrow pairing QR").initiateScan() }
-        buttons.addView(connect, LinearLayout.LayoutParams(0,48.dp,1f).apply { marginEnd=8.dp })
-        buttons.addView(scan, LinearLayout.LayoutParams(0,48.dp,1f))
+        hostButton = actionButton("Host", 0xffffb38a.toInt()) { toggleHost() }
+        buttons.addView(connect, LinearLayout.LayoutParams(0,48.dp,1f).apply { marginEnd=6.dp })
+        buttons.addView(scan, LinearLayout.LayoutParams(0,48.dp,1f).apply { marginEnd=6.dp })
+        buttons.addView(hostButton, LinearLayout.LayoutParams(0,48.dp,1f))
         webContainer = FrameLayout(this)
         rootView.addView(address)
         rootView.addView(buttons)
@@ -72,6 +75,7 @@ class MainActivity : Activity() {
         handleIncoming(intent)
         if(intent.action==Intent.ACTION_MAIN&&intent.hasCategory(Intent.CATEGORY_LAUNCHER))session.openGallery()
         if(session.savedHost.isNotBlank()) startListener()
+        refreshTopBar(true)
         setupPermissions()
     }
     @Suppress("DEPRECATION")
@@ -99,14 +103,38 @@ class MainActivity : Activity() {
     }
     private val Int.dp : Int get() = (this * resources.displayMetrics.density).toInt()
     private fun actionButton(label:String,color:Int,action:()->Unit) = Button(this).apply {
-        text=label;isAllCaps=false;setTextColor(Color.BLACK);typeface=Typeface.DEFAULT_BOLD
+        text=label;isAllCaps=false;setTextColor(Color.BLACK);typeface=Typeface.DEFAULT_BOLD;textSize=13f
+        minWidth=0;minimumWidth=0;setPadding(4.dp,0,4.dp,0)
         background=GradientDrawable().apply{setColor(color);setStroke(2.dp,Color.BLACK)}
         setOnClickListener{action()}
+    }
+    private fun refreshTopBar(updateAddress:Boolean) {
+        hostButton.text=if(session.isHostActive)"Stop host" else "Host"
+        if(updateAddress&&session.isHostActive)address.setText(session.savedHost)
+    }
+    private fun toggleHost() {
+        if(session.isHostActive){
+            session.stopHostingByUser()
+            address.setText("")
+            refreshTopBar(false)
+            Toast.makeText(this,"Hosting stopped.",Toast.LENGTH_SHORT).show()
+            return
+        }
+        if(!session.startHosting(true)){
+            Toast.makeText(this,"Join Wi-Fi or start a hotspot first, then tap Host.",Toast.LENGTH_LONG).show()
+            return
+        }
+        address.setText(session.savedHost)
+        startListener()
+        refreshTopBar(false)
+        Toast.makeText(this,"Hosting on "+session.savedHost+". Tap Host again to stop.",Toast.LENGTH_LONG).show()
     }
     private fun connect(raw:String) {
         if(!session.connect(raw)){Toast.makeText(this,"Enter a private Wi-Fi address such as 192.168.1.5:5173",Toast.LENGTH_LONG).show();return}
         address.setText(session.savedHost)
         startListener()
+        refreshTopBar(false)
+        Toast.makeText(this,"Connected. Pair with the code shown on the host.",Toast.LENGTH_SHORT).show()
     }
     private fun startListener() {
         getSharedPreferences("airthrow",MODE_PRIVATE).edit().putBoolean("listen_at_boot",true).apply()
@@ -116,7 +144,7 @@ class MainActivity : Activity() {
         val prefs=getPreferences(0)
         if(prefs.getBoolean("setup_explained",false))return
         AlertDialog.Builder(this).setTitle("Set up AirThrow")
-            .setMessage("Allow camera for hand gestures and notifications for receiving files while AirThrow runs in the background. Gallery items are shared through Android's Share menu.")
+            .setMessage("Allow camera for hand gestures and notifications for receiving files while AirThrow runs in the background. Swiping AirThrow from recents keeps Catch and hosting alive; if your phone has an aggressive battery saver, set AirThrow to Unrestricted battery. Gallery items are shared through Android's Share menu.")
             .setPositiveButton("Continue"){_,_->
                 prefs.edit().putBoolean("setup_explained",true).apply()
                 val required=mutableListOf<String>()
@@ -154,12 +182,16 @@ class MainActivity : Activity() {
         requestPermissions(permissions,25)
     }
     private fun startCatchService() {
-        try { startForegroundService(Intent(this,CatchCameraService::class.java)) }
+        try {
+            if(session.isConfigured)startListener()
+            startForegroundService(Intent(this,CatchCameraService::class.java))
+        }
         catch(error:Exception){
             session.nativeCatchError(error.message?:"Cannot start Catch camera")
             session.nativeCatchStopped()
         }
     }
+    override fun onResume(){super.onResume();refreshTopBar(false)}
     override fun onRequestPermissionsResult(requestCode:Int,permissions:Array<out String>,results:IntArray){
         super.onRequestPermissionsResult(requestCode,permissions,results)
         if(requestCode==21){val request=pendingPermission;pendingPermission=null;if(results.firstOrNull()==PackageManager.PERMISSION_GRANTED)request?.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) else request?.deny()}
