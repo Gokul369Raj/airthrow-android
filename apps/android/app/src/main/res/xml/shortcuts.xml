@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="grab_photo"
+        android:enabled="true"
+        android:icon="@drawable/ic_airthrow"
+        android:shortcutShortLabel="@string/shortcut_grab_short"
+        android:shortcutLongLabel="@string/shortcut_grab_long">
+        <intent
+            android:action="com.airthrow.app.QUICK_GRAB"
+            android:targetPackage="com.airthrow.app"
+            android:targetClass="com.airthrow.app.MainActivity"/>
+    </shortcut>
+</shortcuts>
