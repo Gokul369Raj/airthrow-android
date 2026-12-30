@@ -7,7 +7,7 @@
 **Ready, set, throw.** Share files between your phone and computer over your own Wi-Fi — with hand-gesture throw, gallery quick-grab and Catch photo. No account, no cloud, no upload.
 
 [![Download APK](https://img.shields.io/badge/Download%20APK-v0.1.2-111111?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Gokul369Raj/airthrow-android/releases/latest/download/AirThrow-v0.1.2.apk)
-[![Android 10+](https://img.shields.io/badge/Android-10%2B%20%C2%B7%20API%2029-3ddc84?style=for-the-badge&logo=android&logoColor=white)](#requirements)
+[![Android 10+](https://img.shields.io/badge/Android-10%2B%20%C2%B7%20API%2029-3ddc84?style=for-the-badge&logo=android&logoColor=white)](#download--install)
 [![License MIT](https://img.shields.io/badge/License-MIT-f8df4e?style=for-the-badge)](LICENSE)
 
 </div>
